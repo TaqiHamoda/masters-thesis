@@ -141,7 +141,7 @@ class VertexChunkCost(pyceres.CostFunction):
 
         self.set_num_residuals(self.n)
         beam_sizes = [degree + 1] * (int(port_present) + int(stbd_present))
-        self.set_parameter_block_sizes(beam_sizes + [1] + [1])
+        self.set_parameter_block_sizes(beam_sizes + [1])
 
         self.port_slot = 0
         self.stbd_slot = 1 if port_present else 0
@@ -197,12 +197,6 @@ class VertexChunkCost(pyceres.CostFunction):
         dR_alpha = np.zeros(self.V)
         np.divide(-ALPHA_JAC * SIRW + 2.0 * ALPHA_JAC * R * SRW2, S,
                   out=dR_alpha, where=active)
-
-        # dR*/dk mirrors dR*/dalpha with (-ALPHA_JAC * r) replaced by
-        # (-ln r), because d ln W / dk = -ln r
-        dR_spread = np.zeros(self.V)
-        np.divide(-SILOGW + 2.0 * R * SLOGW2, S,
-                    out=dR_spread, where=active)
 
         if self.port_present:
             IW_T_p = np.add.reduceat(
