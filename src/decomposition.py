@@ -201,7 +201,7 @@ class Decomposition:
             verbose=cfg.get("verbose", True),
         )
 
-        reflectivity, beam_port, beam_stbd, absorption, spread_exp, summary = ba.solve()
+        reflectivity, beam_port, beam_stbd, absorption, summary = ba.solve()
 
         np.savez_compressed(
             self.dataset.sonar_ba,
@@ -209,7 +209,6 @@ class Decomposition:
             beam_port=beam_port,
             beam_stbd=beam_stbd,
             absorption_coeff=absorption,
-            spread_exp=spread_exp
         )
 
         # Snapshot only the per-observation values needed to build the maps,

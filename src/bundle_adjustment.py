@@ -26,6 +26,8 @@ ALPHA_JAC = 2.0 * np.log(10.0) / 10.0
 # 32768 * 21 * 8 B ~= 5.5 MB.
 CHUNK_TARGET_OBS = 32768
 
+SPREAD_VAL = 2.0  # Spherical spreading exponent (r^-k)
+
 
 # =====================================================================
 # 1. Verbose diagnostics: depression-angle spread + observation counts
@@ -146,7 +148,6 @@ class VertexChunkCost(pyceres.CostFunction):
         # slot of alpha (and of k, when fitted) inside this chunk's
         # parameter/jacobian list: beam blocks first, then alpha, then k
         self.alpha_idx = int(port_present) + int(stbd_present)
-        self.spread_idx = self.alpha_idx + 1
 
     # -----------------------------------------------------------------
 
@@ -163,7 +164,6 @@ class VertexChunkCost(pyceres.CostFunction):
         port_c = parameters[self.port_slot] if self.port_present else None
         stbd_c = parameters[self.stbd_slot] if self.stbd_present else None
         alpha_val = parameters[self.alpha_idx][0]
-        k_val = parameters[self.spread_idx][0]
 
         T = chebvander(u, d)                                # (n, d+1)
         is_port = ch == 0
@@ -177,7 +177,7 @@ class VertexChunkCost(pyceres.CostFunction):
             log_g = T @ stbd_c
         G = np.exp(np.clip(log_g, -15.0, 15.0))
         W = cos_t * np.exp(-ALPHA_JAC * alpha_val * r) * G  # (n,)
-        W = W * np.exp(-k_val * np.log(r))   # r^-k; exactly 1 at k = 0
+        W = W * np.exp(-SPREAD_VAL * np.log(r))   # r^-k
 
         starts = self.seg_starts                           # already local
         S = np.add.reduceat(W * W, starts)                  # sum W^2     (V,)
@@ -247,12 +247,6 @@ class VertexChunkCost(pyceres.CostFunction):
         if jb is not None:
             jb[:] = Ja
 
-        # de/dk = -R* dW/dk - W dR*/dk = R* ln(r) W - W dR*/dk
-        Jk = Rb * np.log(r) * W - W * dR_spread[self.seg_ids]
-        jb = jacobians[self.spread_idx]
-        if jb is not None:
-            jb[:] = Jk
-
         return True
 
 
@@ -291,7 +285,6 @@ def extract_reflectivity(obs_intensity: np.ndarray,
                          beam_stbd_coeffs: np.ndarray,
                          alpha_val: float,
                          degree: int,
-                         spread_val: float,
                          w2_floor: float = 1e-12,
                          min_correlation: float = 0.2,
                          verbose: bool = True):
@@ -317,7 +310,7 @@ def extract_reflectivity(obs_intensity: np.ndarray,
                     T @ beam_stbd_coeffs)
     G = np.exp(np.clip(log_g, -10.0, 10.0))       # match the cost's clamp
     W = obs_cos_incidence * np.exp(-ALPHA_JAC * alpha_val * obs_range) * G
-    W = W * np.exp(-spread_val * np.log(obs_range))
+    W = W * np.exp(-SPREAD_VAL * np.log(obs_range))
 
     S = np.add.reduceat(W * W, group_starts)       # (V,)
     SIW = np.add.reduceat(obs_intensity * W, group_starts)
@@ -383,7 +376,6 @@ def estimate_parameter_covariance(obs_intensity: np.ndarray,
                                    degree: int,
                                    loss_delta: float,
                                    gauge_weight: float,
-                                   spread_val: float = 0.0,
                                    chunk_target: int = CHUNK_TARGET_OBS):
     """Huber-sandwich covariance of [port (d+1) | stbd (d+1) | alpha (1)
     | spreading k (1)] at the solved parameters.
@@ -401,13 +393,12 @@ def estimate_parameter_covariance(obs_intensity: np.ndarray,
     Returns (cov (P, P), info dict with se_alpha, m, ssr, cond_A).
     """
     d = degree
-    P = 2 * (d + 1) + 2
+    P = 2 * (d + 1) + 1
     A = np.zeros((P, P))
     B = np.zeros((P, P))
     ssr = 0.0
     m = 0
     alpha_arr = np.array([float(alpha_val)])
-    spread_arr = np.array([float(spread_val)])
 
     chunks = build_chunks(group_starts, group_ends, chunk_target)
     for cs, ce, g0, g1 in chunks:
@@ -419,7 +410,7 @@ def estimate_parameter_covariance(obs_intensity: np.ndarray,
         # NOTE: the parameter list must mirror what pyceres passes to this
         # chunk (only the blocks present), or the slot mapping is wrong.
         plist = ([beam_port_coeffs] if port_present else []) + \
-               ([beam_stbd_coeffs] if stbd_present else []) + [alpha_arr] + [spread_arr]
+               ([beam_stbd_coeffs] if stbd_present else []) + [alpha_arr]
 
         cost = VertexChunkCost(
             cs, ce,
@@ -430,18 +421,17 @@ def estimate_parameter_covariance(obs_intensity: np.ndarray,
             port_present, stbd_present)
 
         # Buffers must sit at the SAME slots Evaluate indexes them by:
-        # beam blocks (present ones only), then alpha, then k. (Filling
+        # beam blocks (present ones only), then alpha. (Filling
         # slot-by-slot also keeps single-channel chunks correct, where
         # alpha is NOT the last buffer.)
         res = np.zeros(n)
-        jbs = [None] * (int(port_present) + int(stbd_present) + 2)
+        jbs = [None] * (int(port_present) + int(stbd_present) + 1)
         slot = 0
         if port_present:
             jbs[slot] = np.zeros((d + 1) * n); slot += 1
         if stbd_present:
             jbs[slot] = np.zeros((d + 1) * n); slot += 1
         jbs[cost.alpha_idx] = np.zeros(n)
-        jbs[cost.spread_idx] = np.zeros(n)
         cost.Evaluate(plist, res, jbs)
 
         J = np.zeros((n, P))
@@ -450,7 +440,6 @@ def estimate_parameter_covariance(obs_intensity: np.ndarray,
         if stbd_present:
             J[:, d + 1:2 * d + 2] = jbs[cost.stbd_slot].reshape(n, d + 1)
         J[:, 2 * d + 2] = jbs[cost.alpha_idx]
-        J[:, 2 * d + 3] = jbs[cost.spread_idx]
 
         # Huber IRLS weights at the solution
         w = np.minimum(1.0, loss_delta / np.maximum(np.abs(res), 1e-300))
@@ -466,17 +455,13 @@ def estimate_parameter_covariance(obs_intensity: np.ndarray,
     Ainv = np.linalg.inv(A)          # 21x21; use pinv + warning if singular
     cov = Ainv @ B @ Ainv
     info = {
-        "se_alpha": float(np.sqrt(cov[-2, -2])),
-        "se_spread": float(np.sqrt(cov[-1, -1])),
+        "se_alpha": float(np.sqrt(cov[-1, -1])),
         "m": m,
         "ssr": ssr,
         "cond_A": float(np.linalg.cond(A)),
         "sigma2_gaussian": ssr / max(m - P, 1),
         "cov_gaussian": Ainv * (ssr / max(m - P, 1)),
     }
-
-    sd = np.sqrt(np.diag(cov))
-    info["corr_alpha_spread"] = float(cov[-2, -1] / (sd[-2] * sd[-1]))
 
     return cov, info
 
@@ -720,15 +705,6 @@ class BundleAdjustment:
         problem.add_parameter_block(alpha, 1)
         problem.set_parameter_lower_bound(alpha, 0, 0.0)
 
-        # Spreading exponent: W gains a factor r^-k. k = 0 reproduces the
-        # previous model exactly. k ~ 2 is what uncompensated two-way 1/r^2
-        # spreading looks like if the waterfall stores amplitude samples;
-        # k < 0 would mean the instrument's TVG over-compensates.
-        spreading = np.array([0.0], dtype=np.float64)
-        problem.add_parameter_block(spreading, 1)
-        problem.set_parameter_lower_bound(spreading, 0, -1.0)
-        problem.set_parameter_upper_bound(spreading, 0, 5.0)
-
         # Anchor the reflectivity <-> beam pattern scale gauge (c_0 = 0)
         problem.add_residual_block(
             BeamPriorCost(self.beam_degree, self.gauge_weight),
@@ -793,7 +769,7 @@ class BundleAdjustment:
 
             blocks = ([beam_port_coeffs] if port_present else []) \
                      + ([beam_stbd_coeffs] if stbd_present else []) \
-                     + [alpha, spreading]
+                     + [alpha]
             problem.add_residual_block(cost, huber, blocks)
 
         gc.collect()
@@ -855,7 +831,6 @@ class BundleAdjustment:
             beam_stbd_coeffs,
             float(alpha[0]),
             self.beam_degree,
-            float(spreading[0]),
             verbose=self.verbose,
         )
 
@@ -877,13 +852,10 @@ class BundleAdjustment:
             self.beam_degree,
             self.loss_delta,
             self.gauge_weight,
-            float(spreading[0]),
         )
         if self.verbose:
             print(f"Covariance estimate: "
                   f"se_alpha={cinfo['se_alpha']:.6f}, "
-                  f"se_k={cinfo['se_spread']:.6f}, "
-                  f"corr(alpha,k)={cinfo['corr_alpha_spread']:+.4f}, "
                   f"m={cinfo['m']}, cond(A)={cinfo['cond_A']:.3e}")
 
         # Release solver structures
@@ -893,12 +865,11 @@ class BundleAdjustment:
         beam_port = beam_port_coeffs.copy()
         beam_stbd = beam_stbd_coeffs.copy()
         absorption = float(alpha[0])
-        spread_exp = float(spreading[0])
 
         if self.verbose:
-            print(f"Collected results: absorption={absorption:.6f}, spread_exp={spread_exp:.6f}\n"\
+            print(f"Collected results: absorption={absorption:.6f}\n"\
                   f"Port coefficients={beam_port}\n"\
                   f"Starboard coefficients={beam_stbd}\n")
 
         return (reflectivity, beam_port, beam_stbd,
-                absorption, spread_exp, summary)
+                absorption, summary)
